@@ -1,0 +1,9 @@
+# Copy this file to settings.py, set these values, and do not commit settings.py.
+# This creates the Pico's own WPA2 Wi-Fi network. It is separate from your
+# home Wi-Fi. The password must contain 8 to 63 characters.
+ACCESS_POINT_SSID = "Pico-Train-Control"
+ACCESS_POINT_PASSWORD = "choose-a-new-password"
+
+# The DC voltage supplied to MOSFET V+ at full controller output.
+# This is used to translate requested track voltage into PWM duty cycle.
+SUPPLY_VOLTAGE = 12.0

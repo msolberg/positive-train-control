@@ -27,6 +27,24 @@ _pwm = PWM(Pin(GATE_PIN, Pin.OUT), freq=PWM_FREQUENCY_HZ, duty_u16=0)
 _speed_percent = 0.0
 
 
+# Kept in firmware rather than a separate file so deployment still consists of
+# only main.py and the local settings.py.  It deliberately uses no framework or
+# external assets: a phone connected to the Pico AP has no internet access.
+CONTROL_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Train Control</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101820;color:#f7f9fb;font:18px system-ui,sans-serif;min-height:100vh;display:grid;place-items:center}.card{width:min(100%,34rem);padding:1.5rem}h1{margin:0 0 .25rem;font-size:2rem}.sub,#message{color:#b9c5d0}#voltage{font-size:3.5rem;font-weight:700;margin:1.25rem 0 .25rem}input[type=range]{width:100%;height:3rem;accent-color:#35b779}input[type=number]{width:100%;font:inherit;padding:.8rem;border-radius:.5rem;border:1px solid #718096;margin:1rem 0;background:#fff;color:#101820}button{width:100%;border:0;border-radius:.6rem;padding:1rem;font:700 1.1rem system-ui;background:#e5484d;color:#fff;min-height:3.5rem}button:disabled,input:disabled{opacity:.55}#message{min-height:1.5rem;margin-top:1rem;font-size:.9rem}</style>
+</head><body><main class="card"><h1>Train Control</h1><div class="sub">Forward only</div><div id="voltage">-- V</div><label for="slider">Track voltage</label><input id="slider" type="range" min="0" max="1" step="0.1" disabled><label for="number">Set voltage (V)</label><input id="number" type="number" min="0" max="1" step="0.1" inputmode="decimal" disabled><button id="stop" type="button" disabled>STOP</button><div id="message" role="status">Connecting...</div></main>
+<script>
+const slider=document.getElementById('slider'),number=document.getElementById('number'),display=document.getElementById('voltage'),stop=document.getElementById('stop'),message=document.getElementById('message');
+function show(s){const v=Number(s.track_voltage);display.textContent=v.toFixed(1)+' V';slider.value=v;number.value=v;message.textContent='Supply: '+Number(s.supply_voltage).toFixed(1)+' V'}
+async function request(url,options){const r=await fetch(url,options);const data=await r.json();if(!r.ok)throw Error(data.error||'Request failed');return data}
+async function setVoltage(value){try{const s=await request('/api/track?voltage='+encodeURIComponent(value),{method:'PUT'});show(s)}catch(e){message.textContent='Could not set voltage: '+e.message}}
+async function load(){try{const s=await request('/api/status');const max=Number(s.supply_voltage);slider.max=max;number.max=max;show(s);slider.disabled=false;number.disabled=false;stop.disabled=false}catch(e){message.textContent='Could not connect. Reload to try again.'}}
+slider.addEventListener('input',()=>{display.textContent=Number(slider.value).toFixed(1)+' V'});slider.addEventListener('change',()=>setVoltage(slider.value));number.addEventListener('change',()=>setVoltage(number.value));stop.addEventListener('click',async()=>{try{show(await request('/api/stop',{method:'POST'}))}catch(e){message.textContent='Could not stop: '+e.message}});load();
+</script></body></html>"""
+
+
 def set_duty(percent):
     """Set the forward-only PWM duty cycle, from 0 to 100 percent."""
     global _speed_percent
@@ -129,6 +147,18 @@ def _json_response(client, status, payload):
     client.sendall(response.encode())
 
 
+def _html_response(client):
+    """Return the self-contained, phone-friendly control page."""
+    body = CONTROL_PAGE.encode()
+    response = (
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Content-Length: {}\r\n"
+        "Connection: close\r\n\r\n"
+    ).format(len(body)).encode()
+    client.sendall(response + body)
+
+
 def _status(ip_address):
     return {
         "ip": ip_address,
@@ -152,10 +182,15 @@ def _voltage_from_request(target, body):
 def handle_client(client, ip_address):
     """Handle one request. Invalid requests leave the current speed unchanged."""
     try:
-        method, target, _headers, body = _request(client)
+        method, target, headers, body = _request(client)
         path, _query = _parse_query(target)
 
-        if method == "GET" and path in ("/", "/api/status"):
+        # Browsers ask for HTML at / while API clients retain the original JSON
+        # status response there.  /ui always serves the page explicitly.
+        wants_html = "text/html" in headers.get("accept", "")
+        if method == "GET" and (path == "/ui" or (path == "/" and wants_html)):
+            _html_response(client)
+        elif method == "GET" and path in ("/", "/api/status"):
             _json_response(client, "200 OK", _status(ip_address))
         elif method in ("POST", "PUT") and path == "/api/track":
             voltage = set_track_voltage(_voltage_from_request(target, body))

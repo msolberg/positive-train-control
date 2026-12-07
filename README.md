@@ -89,8 +89,16 @@ Access point ready: Pico-Train-Control at http://192.168.4.1
 REST API listening at http://192.168.4.1
 ```
 
-Connect a phone or computer to the configured SSID, then use
-`http://192.168.4.1` for every API request.
+Connect a phone or computer to the configured SSID. Open
+`http://192.168.4.1/` in a browser for the mobile-friendly controller: drag
+the slider and release it to apply a voltage, or use **STOP** to immediately
+set the output to zero. The display is an estimated voltage, not a measured
+rail voltage. If a phone does not show the page at the root address, open
+`http://192.168.4.1/ui` explicitly.
+
+Use `http://192.168.4.1` for API requests. Existing API clients that request
+JSON (including `curl`) retain the original JSON response at `/`; the status
+endpoint at `/api/status` is unambiguous.
 
 ## REST API
 
@@ -100,7 +108,7 @@ sensor.
 
 | Request | Description |
 | --- | --- |
-| `GET /` or `GET /api/status` | Read controller state. |
+| `GET /` or `GET /api/status` | Read controller state. (`/` shows the control page to a web browser.) |
 | `PUT` or `POST /api/track?voltage=4.5` | Set estimated track voltage. |
 | `PUT` or `POST /api/track` with `{"voltage": 4.5}` JSON | Set estimated track voltage using a JSON body. |
 | `POST /api/stop` | Set PWM to zero immediately. |

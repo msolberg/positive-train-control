@@ -1,35 +1,30 @@
-"""Pico W WPA2 access-point web API for forward-only PWM train control.
+"""Raspberry Pi web API for forward-only PWM train control.
 
-Copy settings.py.example to settings.py, choose access-point credentials, then
-copy both files to the Pico as :main.py and :settings.py. The PWM output is
-always initialized off before the access point or HTTP server starts.
+Run this on Raspberry Pi OS after copying settings.py.example to settings.py.
+The PWM output is initialized off before the HTTP server accepts connections.
 """
 
-import gc
+import json
+import signal
 import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
-import network
-import ujson
-from machine import Pin, PWM
+from gpiozero import PWMOutputDevice
 
-from settings import ACCESS_POINT_SSID, ACCESS_POINT_PASSWORD, SUPPLY_VOLTAGE
+from settings import BIND_ADDRESS, GATE_GPIO, HTTP_PORT, PWM_FREQUENCY_HZ, SUPPLY_VOLTAGE
 
 
-# Physical Pico pin 1 is GPIO 0. It connects to the MOSFET driver's IN pin.
-GATE_PIN = 0
-PWM_FREQUENCY_HZ = 20_000
-HTTP_PORT = 80
-ACCESS_POINT_IP = "192.168.4.1"
-
-# A PWM peripheral retains its output without CPU intervention. Initialize it
-# off so a reboot cannot inadvertently power the track.
-_pwm = PWM(Pin(GATE_PIN, Pin.OUT), freq=PWM_FREQUENCY_HZ, duty_u16=0)
+# PWMOutputDevice uses BCM GPIO numbering. GPIO 18 is physical pin 12 and is
+# hardware-PWM-capable. The MOSFET input must never be connected to a Pi 5 V
+# pin, and the Pi and MOSFET driver must share ground.
+_pwm = PWMOutputDevice(GATE_GPIO, active_high=True, initial_value=0,
+                       frequency=PWM_FREQUENCY_HZ)
 _speed_percent = 0.0
+_state_lock = threading.Lock()
 
 
-# Kept in firmware rather than a separate file so deployment still consists of
-# only main.py and the local settings.py.  It deliberately uses no framework or
-# external assets: a phone connected to the Pico AP has no internet access.
 CONTROL_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Train Control</title>
 <style>
@@ -51,16 +46,14 @@ def set_duty(percent):
     percent = float(percent)
     if not 0 <= percent <= 100:
         raise ValueError("duty must be between 0 and 100")
-    _pwm.duty_u16(round(percent * 65535 / 100))
-    _speed_percent = percent
+    with _state_lock:
+        _pwm.value = percent / 100
+        _speed_percent = percent
     return percent
 
 
 def set_track_voltage(voltage):
-    """Set approximate average track voltage from 0 through SUPPLY_VOLTAGE.
-
-    This is calculated from PWM duty cycle; it is not a voltage measurement.
-    """
+    """Set approximate average track voltage from 0 through SUPPLY_VOLTAGE."""
     voltage = float(voltage)
     if not 0 <= voltage <= SUPPLY_VOLTAGE:
         raise ValueError("voltage must be between 0 and {}".format(SUPPLY_VOLTAGE))
@@ -73,162 +66,118 @@ def off():
     return set_duty(0)
 
 
-def start_access_point():
-    """Start a WPA2 access point at the fixed address 192.168.4.1."""
-    if not 8 <= len(ACCESS_POINT_PASSWORD) <= 63:
-        raise ValueError("ACCESS_POINT_PASSWORD must contain 8 to 63 characters")
-
-    # Do not leave a failed/previous station connection consuming the radio.
-    network.WLAN(network.WLAN.IF_STA).active(False)
-    ap = network.WLAN(network.WLAN.IF_AP)
-    ap.active(False)
-    # Configure before activating the AP. Do not set max_clients here: the
-    # installed Pico 2 W firmware rejects that optional configuration field.
-    ap.config(ssid=ACCESS_POINT_SSID, key=ACCESS_POINT_PASSWORD)
-    ap.ifconfig((ACCESS_POINT_IP, "255.255.255.0", ACCESS_POINT_IP, ACCESS_POINT_IP))
-    ap.active(True)
-    print("Access point ready: {} at http://{}".format(
-        ACCESS_POINT_SSID, ACCESS_POINT_IP
-    ))
-    return ACCESS_POINT_IP
+def _local_ip():
+    """Return the primary LAN address when it can be determined."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 1))
+        return probe.getsockname()[0]
+    except OSError:
+        return "localhost"
+    finally:
+        probe.close()
 
 
-def _parse_query(path):
-    """Return (path_without_query, {query_key: query_value})."""
-    if "?" not in path:
-        return path, {}
-    path, query_string = path.split("?", 1)
-    query = {}
-    for item in query_string.split("&"):
-        if "=" in item:
-            key, value = item.split("=", 1)
-            query[key] = value
-    return path, query
-
-
-def _request(client):
-    """Read one small HTTP request and return method, target, headers, body."""
-    client.settimeout(2)
-    data = b""
-    while b"\r\n\r\n" not in data and len(data) < 4096:
-        chunk = client.recv(512)
-        if not chunk:
-            break
-        data += chunk
-    if b"\r\n\r\n" not in data:
-        raise ValueError("incomplete HTTP request")
-
-    header_bytes, body = data.split(b"\r\n\r\n", 1)
-    lines = header_bytes.decode().split("\r\n")
-    method, target, _version = lines[0].split(" ", 2)
-    headers = {}
-    for line in lines[1:]:
-        if ":" in line:
-            key, value = line.split(":", 1)
-            headers[key.lower()] = value.strip()
-
-    content_length = int(headers.get("content-length", "0"))
-    while len(body) < content_length:
-        chunk = client.recv(content_length - len(body))
-        if not chunk:
-            break
-        body += chunk
-    return method, target, headers, body
-
-
-def _json_response(client, status, payload):
-    body = ujson.dumps(payload)
-    response = (
-        "HTTP/1.1 {}\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: {}\r\n"
-        "Connection: close\r\n\r\n{}"
-    ).format(status, len(body), body)
-    client.sendall(response.encode())
-
-
-def _html_response(client):
-    """Return the self-contained, phone-friendly control page."""
-    body = CONTROL_PAGE.encode()
-    response = (
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/html; charset=utf-8\r\n"
-        "Content-Length: {}\r\n"
-        "Connection: close\r\n\r\n"
-    ).format(len(body)).encode()
-    client.sendall(response + body)
-
-
-def _status(ip_address):
+def _status():
+    with _state_lock:
+        speed_percent = _speed_percent
     return {
-        "ip": ip_address,
+        "ip": _local_ip(),
         "supply_voltage": SUPPLY_VOLTAGE,
-        "speed_percent": _speed_percent,
-        "track_voltage": SUPPLY_VOLTAGE * _speed_percent / 100,
+        "speed_percent": speed_percent,
+        "track_voltage": SUPPLY_VOLTAGE * speed_percent / 100,
         "direction": "forward_only",
     }
 
 
-def _voltage_from_request(target, body):
-    _path, query = _parse_query(target)
+def _voltage_from_request(handler):
+    query = parse_qs(urlparse(handler.path).query)
     if "voltage" in query:
-        return query["voltage"]
-    if body:
-        payload = ujson.loads(body.decode())
+        return query["voltage"][-1]
+    content_length = int(handler.headers.get("Content-Length", "0"))
+    if content_length:
+        payload = json.loads(handler.rfile.read(content_length).decode("utf-8"))
         return payload["voltage"]
-    raise ValueError("provide voltage as ?voltage=... or JSON {\"voltage\": ...}")
+    raise ValueError('provide voltage as ?voltage=... or JSON {"voltage": ...}')
 
 
-def handle_client(client, ip_address):
-    """Handle one request. Invalid requests leave the current speed unchanged."""
-    try:
-        method, target, headers, body = _request(client)
-        path, _query = _parse_query(target)
+class ControlRequestHandler(BaseHTTPRequestHandler):
+    """HTTP endpoints for status, speed control, and the built-in control UI."""
 
-        # Browsers ask for HTML at / while API clients retain the original JSON
-        # status response there.  /ui always serves the page explicitly.
-        wants_html = "text/html" in headers.get("accept", "")
-        if method == "GET" and (path == "/ui" or (path == "/" and wants_html)):
-            _html_response(client)
-        elif method == "GET" and path in ("/", "/api/status"):
-            _json_response(client, "200 OK", _status(ip_address))
-        elif method in ("POST", "PUT") and path == "/api/track":
-            voltage = set_track_voltage(_voltage_from_request(target, body))
-            response = _status(ip_address)
-            response["requested_voltage"] = voltage
-            _json_response(client, "200 OK", response)
-        elif method == "POST" and path == "/api/stop":
-            off()
-            _json_response(client, "200 OK", _status(ip_address))
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format_string, *args):
+        print("{} - {}".format(self.address_string(), format_string % args))
+
+    def _send_json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self):
+        body = CONTROL_PAGE.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        wants_html = "text/html" in self.headers.get("Accept", "")
+        if path == "/ui" or (path == "/" and wants_html):
+            self._send_html()
+        elif path in ("/", "/api/status"):
+            self._send_json(200, _status())
         else:
-            _json_response(client, "404 Not Found", {"error": "unknown endpoint"})
-    except (ValueError, KeyError, TypeError) as error:
-        _json_response(client, "400 Bad Request", {"error": str(error)})
-    except Exception as error:
-        # Keep the current PWM state on a transient request/socket error.
-        print("Request error:", error)
+            self._send_json(404, {"error": "unknown endpoint"})
+
+    def do_POST(self):
+        self._control_request()
+
+    def do_PUT(self):
+        self._control_request()
+
+    def _control_request(self):
+        path = urlparse(self.path).path
         try:
-            _json_response(client, "500 Internal Server Error", {"error": "server error"})
-        except Exception:
-            pass
-    finally:
-        client.close()
-        gc.collect()
+            if path == "/api/track":
+                voltage = set_track_voltage(_voltage_from_request(self))
+                response = _status()
+                response["requested_voltage"] = voltage
+                self._send_json(200, response)
+            elif path == "/api/stop" and self.command == "POST":
+                off()
+                self._send_json(200, _status())
+            else:
+                self._send_json(404, {"error": "unknown endpoint"})
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+            self._send_json(400, {"error": str(error)})
 
 
 def serve():
-    """Start the access point then serve requests forever on HTTP port 80."""
+    """Serve the control application using the Pi's existing network."""
     off()
-    ip_address = start_access_point()
-    address = socket.getaddrinfo("0.0.0.0", HTTP_PORT)[0][-1]
-    server = socket.socket()
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(address)
-    server.listen(1)
-    print("REST API listening at http://{}".format(ip_address))
-    while True:
-        client, _remote_address = server.accept()
-        handle_client(client, ip_address)
+    server = ThreadingHTTPServer((BIND_ADDRESS, HTTP_PORT), ControlRequestHandler)
+    ip_address = _local_ip()
+    print("REST API listening at http://{}:{}".format(ip_address, HTTP_PORT))
+    try:
+        server.serve_forever()
+    finally:
+        off()
+        server.server_close()
+        _pwm.close()
+
+
+def _shutdown(_signal_number, _frame):
+    raise KeyboardInterrupt
+
+
+signal.signal(signal.SIGINT, _shutdown)
+signal.signal(signal.SIGTERM, _shutdown)
 
 
 if __name__ == "__main__":

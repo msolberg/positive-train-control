@@ -1,8 +1,16 @@
 # Copy this file to settings.py, set these values, and do not commit settings.py.
-# This creates the Pico's own WPA2 Wi-Fi network. It is separate from your
-# home Wi-Fi. The password must contain 8 to 63 characters.
-ACCESS_POINT_SSID = "Pico-Train-Control"
-ACCESS_POINT_PASSWORD = "choose-a-new-password"
+
+# BCM GPIO number connected to the MOSFET driver's IN pin. GPIO 18 is physical
+# pin 12 and supports hardware PWM. Do not use Raspberry Pi physical pin 1: it
+# is 3.3 V, not a GPIO output.
+GATE_GPIO = 18
+PWM_FREQUENCY_HZ = 20_000
+
+# The web server uses the Pi's existing Wi-Fi or Ethernet connection.
+# Port 8080 avoids requiring root privileges; change to 80 only when the
+# service is granted permission to bind privileged ports.
+BIND_ADDRESS = "0.0.0.0"
+HTTP_PORT = 8080
 
 # The DC voltage supplied to MOSFET V+ at full controller output.
 # This is used to translate requested track voltage into PWM duty cycle.

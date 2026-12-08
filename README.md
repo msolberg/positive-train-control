@@ -1,110 +1,101 @@
 # Positive train control
 
-Forward-only web control for a conventional DC model train, using a Raspberry
-Pi Pico 2 W and a low-side MOSFET driver. The Pico creates its own Wi-Fi
-network and provides a small REST API for setting the track's PWM duty cycle
-as an approximate voltage.
+Forward-only web control for a conventional DC model train, running on a Raspberry Pi with Raspberry Pi OS and a low-side MOSFET driver. The Pi uses its normal Wi-Fi or Ethernet connection and serves a small REST API for setting the track's PWM duty cycle as an approximate voltage.
 
 This is not DCC control, and it does not measure the actual rail voltage.
 
 ## What it does
 
-At boot the Pico:
+At startup the application sets the MOSFET output off, then listens on the Pi's network address. Visit `http://<pi-address>:8080/` for the phone-friendly controller, or use its REST API. The output is also switched off on normal service shutdown (`SIGTERM`) and `Ctrl-C`.
 
-1. Sets the MOSFET output off, so the track starts unpowered.
-2. Creates a WPA2 Wi-Fi access point with the configured name and password.
-3. Listens for HTTP requests at the fixed address `http://192.168.4.1/`.
-
-The network does not provide internet access. When a phone or computer says
-that the network has “no internet”, remain connected anyway.
+The Pi must be connected to the network that will control the train. If it needs to create its own Wi-Fi network, configure that separately in Raspberry Pi OS (for example with NetworkManager); this application no longer creates a Wi-Fi access point itself.
 
 ## Hardware and wiring
 
-The project is designed for the Adafruit single-channel MOSFET Driver or an
-equivalent low-side MOSFET switch. The MOSFET controls forward motion only;
-it cannot reverse the DC rail polarity.
+The default configuration uses BCM GPIO 18, which is **physical pin 12** on the 40-pin Raspberry Pi header. It connects to the Adafruit single-channel MOSFET Driver's `IN` pin, or the input of an equivalent low-side MOSFET switch.
 
 ```text
-Pico physical pin 1 (GP0)  -> MOSFET IN
-Pico GND                   -> MOSFET GND
+Raspberry Pi physical pin 12 (BCM GPIO 18) -> MOSFET IN
+Raspberry Pi GND                            -> MOSFET GND
 
-Train DC supply +          -> MOSFET V+
-Train DC supply -          -> MOSFET GND
-MOSFET OUT+                -> track rail A
-MOSFET OUT-                -> track rail B
+Train DC supply +                           -> MOSFET V+
+Train DC supply -                           -> MOSFET GND
+MOSFET OUT+                                 -> track rail A
+MOSFET OUT-                                 -> track rail B
 ```
 
-Choose which rail is `OUT+` so the locomotive moves in the desired forward
-direction. Reversing requires an H-bridge or separate polarity-reversing
-circuit.
+Do **not** connect the MOSFET input to Raspberry Pi physical pin 1: it is a 3.3 V supply pin, not GPIO. GPIO signals are 3.3 V only; verify that the MOSFET driver's input accepts a 3.3 V logic level. The Pi and MOSFET driver must share a ground, but the Pi must not power the train directly.
 
-Use only a DC supply within the MOSFET board's voltage and current ratings.
-The Pico controls the MOSFET signal; it must not power the train directly.
+Choose which rail is `OUT+` so the locomotive moves in the desired forward direction. Reversing requires an H-bridge or separate polarity-reversing circuit.
 
-## Prerequisites
+GPIO 18 is selected because it supports hardware PWM, although the exact PWM implementation is determined by the GPIO backend installed on Raspberry Pi OS. Verify the waveform and MOSFET/driver ratings with the real hardware; especially at the default 20 kHz frequency, software PWM can be unsuitable on some Pi models or GPIO backends.
 
-- Raspberry Pi Pico 2 W running MicroPython, tested with v1.29.0.
-- `mpremote` installed on the computer used for deployment.
-- A DC train supply and properly rated MOSFET driver.
+## Install and configure
 
-## Configure and deploy
-
-Create a local settings file. It is intentionally excluded from Git:
+On a Raspberry Pi running Raspberry Pi OS, clone or copy this project, then install its Python dependency:
 
 ```sh
+sudo apt update
+sudo apt install python3-gpiozero
+cd positive-train-control
 cp settings.py.example settings.py
 ```
 
-Edit `settings.py`. The access-point password must contain 8 to 63 characters:
+Edit `settings.py` for the actual wiring and supply voltage:
 
 ```python
-ACCESS_POINT_SSID = "Pico-Train-Control"
-ACCESS_POINT_PASSWORD = "choose-a-new-password"
+GATE_GPIO = 18          # BCM number; physical pin 12
+PWM_FREQUENCY_HZ = 20_000
+BIND_ADDRESS = "0.0.0.0"
+HTTP_PORT = 8080
 SUPPLY_VOLTAGE = 12.0
 ```
 
-`SUPPLY_VOLTAGE` must be the measured DC voltage at the MOSFET's `V+` input
-when the train controller is at its intended full output. It is used only to
-convert an API voltage request to PWM duty cycle.
+`SUPPLY_VOLTAGE` should be the measured DC voltage at the MOSFET's `V+` input when the train controller is at its intended full output. It is used only to convert a requested API voltage into a PWM duty cycle.
 
-Copy the application and settings to the Pico, then reboot it. Adjust the USB
-device path if necessary.
+Run the controller:
 
 ```sh
-mpremote connect /dev/ttyACM0 fs cp settings.py :settings.py
-mpremote connect /dev/ttyACM0 fs cp main.py :main.py
-mpremote connect /dev/ttyACM0 reset
+python3 main.py
 ```
 
-To view startup logs and confirm the access point name, open the serial REPL:
+The startup line prints the LAN address selected by the Pi. To find the Pi's addresses independently, run `hostname -I`. Open `http://<pi-address>:8080/` in a browser. The browser slider applies its new value when released; **STOP** immediately sets the output to zero.
+
+To use port 80, set `HTTP_PORT = 80` and run through a service granted the ability to bind privileged ports (or use a reverse proxy). Port 8080 is the default so manual runs do not require root. Do not run the controller as root unless that is specifically required by the GPIO setup on the Pi.
+
+## Run at boot
+
+Create `/etc/systemd/system/train-control.service` (adjust the `User` and `WorkingDirectory` values to match the Pi):
+
+```ini
+[Unit]
+Description=Positive train control
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/positive-train-control
+ExecStart=/usr/bin/python3 /home/pi/positive-train-control/main.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then enable it:
 
 ```sh
-mpremote connect /dev/ttyACM0 repl
+sudo systemctl daemon-reload
+sudo systemctl enable --now train-control
+sudo systemctl status train-control
 ```
-
-Press `Ctrl-D` to soft-reboot. Expected output includes:
-
-```text
-Access point ready: Pico-Train-Control at http://192.168.4.1
-REST API listening at http://192.168.4.1
-```
-
-Connect a phone or computer to the configured SSID. Open
-`http://192.168.4.1/` in a browser for the mobile-friendly controller: drag
-the slider and release it to apply a voltage, or use **STOP** to immediately
-set the output to zero. The display is an estimated voltage, not a measured
-rail voltage. If a phone does not show the page at the root address, open
-`http://192.168.4.1/ui` explicitly.
-
-Use `http://192.168.4.1` for API requests. Existing API clients that request
-JSON (including `curl`) retain the original JSON response at `/`; the status
-endpoint at `/api/status` is unambiguous.
 
 ## REST API
 
-All successful responses are JSON. `track_voltage` is the configured supply
-voltage multiplied by PWM duty cycle; it is an estimate, not feedback from a
-sensor.
+All successful responses are JSON. `track_voltage` is the configured supply voltage multiplied by PWM duty cycle; it is an estimate, not feedback from a sensor.
 
 | Request | Description |
 | --- | --- |
@@ -113,40 +104,22 @@ sensor.
 | `PUT` or `POST /api/track` with `{"voltage": 4.5}` JSON | Set estimated track voltage using a JSON body. |
 | `POST /api/stop` | Set PWM to zero immediately. |
 
-The requested voltage must be in the inclusive range `0` through
-`SUPPLY_VOLTAGE`. Invalid requests return `400 Bad Request` and leave the
-current speed unchanged.
-
-Examples:
+Examples (replace the address as appropriate):
 
 ```sh
-curl http://192.168.4.1/api/status
-curl -X PUT 'http://192.168.4.1/api/track?voltage=4.5'
-curl -X PUT http://192.168.4.1/api/track \
+curl http://raspberrypi.local:8080/api/status
+curl -X PUT 'http://raspberrypi.local:8080/api/track?voltage=4.5'
+curl -X PUT http://raspberrypi.local:8080/api/track \
   -H 'Content-Type: application/json' \
   -d '{"voltage": 4.5}'
-curl -X POST http://192.168.4.1/api/stop
+curl -X POST http://raspberrypi.local:8080/api/stop
 ```
 
-An example status response:
-
-```json
-{
-  "ip": "192.168.4.1",
-  "supply_voltage": 12.0,
-  "speed_percent": 37.5,
-  "track_voltage": 4.5,
-  "direction": "forward_only"
-}
-```
+The requested voltage must be in the inclusive range `0` through `SUPPLY_VOLTAGE`. Invalid requests return `400 Bad Request` and leave the current speed unchanged.
 
 ## Safety and operating limits
 
 - Start with a low requested voltage, especially after wiring changes.
-- A locomotive can draw substantially more current during startup or a stall;
-  verify the MOSFET driver's continuous and peak current ratings.
-- The Wi-Fi access point uses WPA2, but the REST API intentionally has no
-  additional authentication. Give the Wi-Fi password only to trusted people,
-  and switch the train supply off before servicing track or wiring.
-- The server processes one request at a time and is for local control, not
-  exposure to the public internet.
+- A locomotive can draw substantially more current during startup or a stall; verify the MOSFET driver's continuous and peak current ratings.
+- The REST API has no authentication. Restrict it to a trusted local network; do not expose it directly to the public internet.
+- The application can turn the output off during startup and orderly shutdown, but software cannot make a switching circuit fail-safe. Switch the train supply off before servicing track or wiring, and consider an independent physical emergency-stop switch.

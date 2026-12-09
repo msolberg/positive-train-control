@@ -5,7 +5,7 @@
 # is 3.3 V, not a GPIO output.
 FORWARD_INPUT_GPIO = 18  # DRV8871 IN1; physical pin 12
 REVERSE_INPUT_GPIO = 19  # DRV8871 IN2; physical pin 35
-PWM_FREQUENCY_HZ = 20_000
+PWM_FREQUENCY_HZ = 5_000
 
 # Both inputs are held low for this interval before a requested direction
 # reversal. Increase it if the locomotive needs more time to coast to a stop.

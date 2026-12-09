@@ -1,10 +1,15 @@
 # Copy this file to settings.py, set these values, and do not commit settings.py.
 
-# BCM GPIO number connected to the MOSFET driver's IN pin. GPIO 18 is physical
-# pin 12 and supports hardware PWM. Do not use Raspberry Pi physical pin 1: it
+# BCM GPIO numbers connected to the DRV8871 inputs. GPIO 18 is physical pin 12
+# and GPIO 19 is physical pin 35. Do not use Raspberry Pi physical pin 1: it
 # is 3.3 V, not a GPIO output.
-GATE_GPIO = 18
+FORWARD_INPUT_GPIO = 18  # DRV8871 IN1; physical pin 12
+REVERSE_INPUT_GPIO = 19  # DRV8871 IN2; physical pin 35
 PWM_FREQUENCY_HZ = 20_000
+
+# Both inputs are held low for this interval before a requested direction
+# reversal. Increase it if the locomotive needs more time to coast to a stop.
+REVERSAL_COAST_SECONDS = 0.25
 
 # The web server uses the Pi's existing Wi-Fi or Ethernet connection.
 # Port 8080 avoids requiring root privileges; change to 80 only when the
